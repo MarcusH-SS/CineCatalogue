@@ -6,29 +6,47 @@ import {
   deleteDoc,
 } from 'firebase/firestore';
 
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import { Movie } from '../types/movie';
 
 import {
   listMoviesForSync,
-  insertMovie,
   markMovieSynced,
   permanentlyDeleteMovie,
+  importCloudMovie,
 } from './sqliteMovies';
 
+// Controla as sincronizações em andamento.
 const activeSyncs = new Map<string, Promise<void>>();
 
+// Controla solicitações feitas durante uma sincronização.
+const pendingSyncs = new Set<string>();
+
+// Verifica se o usuário está autenticado no Firebase.
+function isAuthenticated(userId: string): boolean {
+  return auth.currentUser?.uid === userId;
+}
+
+// Inicia a sincronização dos favoritos.
 export function syncMovies(userId: string): Promise<void> {
-  if (!userId || userId.startsWith('local:')) {
+  if (
+    !userId ||
+    userId.startsWith('local:') ||
+    !isAuthenticated(userId)
+  ) {
     return Promise.resolve();
   }
 
-  const existing = activeSyncs.get(userId);
+  const existingSync = activeSyncs.get(userId);
 
-  if (existing) return existing;
+  if (existingSync) {
+    pendingSyncs.add(userId);
+    return existingSync;
+  }
 
-  const task = performSync(userId).finally(() => {
+  const task = runSync(userId).finally(() => {
     activeSyncs.delete(userId);
+    pendingSyncs.delete(userId);
   });
 
   activeSyncs.set(userId, task);
@@ -36,32 +54,65 @@ export function syncMovies(userId: string): Promise<void> {
   return task;
 }
 
+// Repete a sincronização quando existem novas solicitações.
+async function runSync(userId: string): Promise<void> {
+  do {
+    pendingSyncs.delete(userId);
+
+    if (!isAuthenticated(userId)) {
+      return;
+    }
+
+    await performSync(userId);
+  } while (
+    pendingSyncs.has(userId) &&
+    isAuthenticated(userId)
+  );
+}
+
+// Executa a comunicação entre SQLite e Firebase.
 async function performSync(userId: string): Promise<void> {
   const favoritesRef = collection(
     db,
-    `users/${userId}/favorites`
+    'users',
+    userId,
+    'favorites'
   );
 
   const localMovies = await listMoviesForSync(userId);
 
-  // 1. Envia alterações locais para o Firebase.
   for (const local of localMovies) {
+    if (!isAuthenticated(userId)) {
+      return;
+    }
+
     const movieRef = doc(
       favoritesRef,
       String(local.id)
     );
 
+    // DELETE - Exclui do Firebase.
     if (local.syncStatus === 'deleted') {
       await deleteDoc(movieRef);
 
-      await permanentlyDeleteMovie(
+      if (!isAuthenticated(userId)) {
+        return;
+      }
+
+      const removed = await permanentlyDeleteMovie(
         local.localId,
-        userId
+        userId,
+        local.updatedAt
       );
+
+      if (!removed) {
+        pendingSyncs.add(userId);
+      }
 
       continue;
     }
 
+    // CREATE e UPDATE - Envia alterações ao Firebase.
     if (local.syncStatus === 'pending') {
       const movie: Movie = {
         id: local.id,
@@ -74,41 +125,39 @@ async function performSync(userId: string): Promise<void> {
 
       await setDoc(movieRef, movie);
 
-      await markMovieSynced(
+      if (!isAuthenticated(userId)) {
+        return;
+      }
+
+      const marked = await markMovieSynced(
         local.localId,
-        userId
-      );
-    }
-  }
-
-  // 2. Busca os favoritos existentes no Firebase.
-  const snapshot = await getDocsFromServer(favoritesRef);
-
-  const cloudMovies = snapshot.docs.map(
-    (item) => item.data() as Movie
-  );
-
-  const updatedLocalMovies = await listMoviesForSync(userId);
-
-  // 3. Importa filmes que ainda não existem no SQLite.
-  for (const movie of cloudMovies) {
-    const alreadyLocal = updatedLocalMovies.some(
-      (local) => local.id === movie.id
-    );
-
-    if (!alreadyLocal) {
-      await insertMovie(userId, movie);
-
-      const imported = (await listMoviesForSync(userId)).find(
-        (local) => local.id === movie.id
+        userId,
+        local.updatedAt
       );
 
-      if (imported) {
-        await markMovieSynced(
-          imported.localId,
-          userId
-        );
+      if (!marked) {
+        pendingSyncs.add(userId);
       }
     }
   }
+
+  if (!isAuthenticated(userId)) {
+    return;
+  }
+
+  // READ - Busca os favoritos armazenados no Firebase.
+  const snapshot = await getDocsFromServer(favoritesRef);
+
+  for (const item of snapshot.docs) {
+    if (!isAuthenticated(userId)) {
+      return;
+    }
+
+    const movie = item.data() as Movie;
+
+    // Importa sem sobrescrever registros locais.
+    await importCloudMovie(userId, movie);
+  }
+
+  console.log('Sincronização dos favoritos concluída.');
 }
