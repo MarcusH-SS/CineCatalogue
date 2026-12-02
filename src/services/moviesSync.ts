@@ -1,8 +1,7 @@
-
 import {
   collection,
   doc,
-  getDocs,
+  getDocsFromServer,
   setDoc,
   deleteDoc,
 } from 'firebase/firestore';
@@ -11,33 +10,55 @@ import { db } from './firebase';
 import { Movie } from '../types/movie';
 
 import {
-  listMovies,
+  listMoviesForSync,
   insertMovie,
   markMovieSynced,
+  permanentlyDeleteMovie,
 } from './sqliteMovies';
 
-export async function syncMovies(userId: string): Promise<void> {
-  if (!userId) return;
+const activeSyncs = new Map<string, Promise<void>>();
 
-  const favoritesRef = collection(db, `users/${userId}/favorites`);
-  const snapshot = await getDocs(favoritesRef);
+export function syncMovies(userId: string): Promise<void> {
+  if (!userId || userId.startsWith('local:')) {
+    return Promise.resolve();
+  }
 
-  const cloudMovies = snapshot.docs.map(
-    (item) => item.data() as Movie
+  const existing = activeSyncs.get(userId);
+
+  if (existing) return existing;
+
+  const task = performSync(userId).finally(() => {
+    activeSyncs.delete(userId);
+  });
+
+  activeSyncs.set(userId, task);
+
+  return task;
+}
+
+async function performSync(userId: string): Promise<void> {
+  const favoritesRef = collection(
+    db,
+    `users/${userId}/favorites`
   );
 
-  const localMovies = await listMovies(userId);
+  const localMovies = await listMoviesForSync(userId);
 
-  // 1. Envia para o Firebase os filmes novos ou alterados localmente.
+  // 1. Envia alterações locais para o Firebase.
   for (const local of localMovies) {
     const movieRef = doc(
-      db,
-      `users/${userId}/favorites`,
+      favoritesRef,
       String(local.id)
     );
 
     if (local.syncStatus === 'deleted') {
       await deleteDoc(movieRef);
+
+      await permanentlyDeleteMovie(
+        local.localId,
+        userId
+      );
+
       continue;
     }
 
@@ -52,24 +73,42 @@ export async function syncMovies(userId: string): Promise<void> {
       };
 
       await setDoc(movieRef, movie);
-      await markMovieSynced(local.localId, userId);
+
+      await markMovieSynced(
+        local.localId,
+        userId
+      );
     }
   }
 
-  // 2. Baixa do Firebase os filmes que ainda não existem localmente.
+  // 2. Busca os favoritos existentes no Firebase.
+  const snapshot = await getDocsFromServer(favoritesRef);
+
+  const cloudMovies = snapshot.docs.map(
+    (item) => item.data() as Movie
+  );
+
+  const updatedLocalMovies = await listMoviesForSync(userId);
+
+  // 3. Importa filmes que ainda não existem no SQLite.
   for (const movie of cloudMovies) {
-    const alreadyLocal = localMovies.some(
+    const alreadyLocal = updatedLocalMovies.some(
       (local) => local.id === movie.id
     );
 
     if (!alreadyLocal) {
       await insertMovie(userId, movie);
-      await markMovieSynced(
-        (await listMovies(userId)).find(
-          (local) => local.id === movie.id
-        )!.localId,
-        userId
+
+      const imported = (await listMoviesForSync(userId)).find(
+        (local) => local.id === movie.id
       );
+
+      if (imported) {
+        await markMovieSynced(
+          imported.localId,
+          userId
+        );
+      }
     }
   }
 }
