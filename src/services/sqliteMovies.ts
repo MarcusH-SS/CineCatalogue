@@ -1,4 +1,3 @@
-
 import * as SQLite from 'expo-sqlite';
 import * as Crypto from 'expo-crypto';
 import { Movie } from '../types/movie';
@@ -61,10 +60,12 @@ function mapRow(row: any): LocalMovie {
   };
 }
 
+// Inicializa o banco local de filmes.
 export async function initLocalMoviesDB(): Promise<void> {
   await getDatabase();
 }
 
+// CREATE - Adiciona um filme.
 export async function insertMovie(
   userId: string,
   movie: Movie
@@ -98,6 +99,7 @@ export async function insertMovie(
   );
 }
 
+// READ - Lista os filmes disponíveis.
 export async function listMovies(
   userId: string
 ): Promise<LocalMovie[]> {
@@ -113,6 +115,7 @@ export async function listMovies(
   return rows.map(mapRow);
 }
 
+// Lista todos os filmes, incluindo exclusões pendentes.
 export async function listMoviesForSync(
   userId: string
 ): Promise<LocalMovie[]> {
@@ -128,6 +131,7 @@ export async function listMoviesForSync(
   return rows.map(mapRow);
 }
 
+// UPDATE - Atualiza os dados de um filme.
 export async function updateMovie(
   localId: string,
   userId: string,
@@ -153,6 +157,7 @@ export async function updateMovie(
   );
 }
 
+// Marca um filme como sincronizado.
 export async function markMovieSynced(
   localId: string,
   userId: string
@@ -166,6 +171,7 @@ export async function markMovieSynced(
   );
 }
 
+// DELETE - Marca um filme para exclusão.
 export async function deleteMovie(
   localId: string,
   userId: string
@@ -180,6 +186,7 @@ export async function deleteMovie(
   );
 }
 
+// Remove definitivamente um filme após sincronização.
 export async function permanentlyDeleteMovie(
   localId: string,
   userId: string
@@ -190,4 +197,83 @@ export async function permanentlyDeleteMovie(
     'DELETE FROM movies WHERE localId = ? AND userId = ?;',
     [localId, userId]
   );
+}
+
+// Transfere os filmes de uma conta offline para o Firebase.
+export async function migrateMoviesUserId(
+  fromUserId: string,
+  toUserId: string
+): Promise<void> {
+  if (
+    !fromUserId ||
+    !toUserId ||
+    fromUserId === toUserId
+  ) {
+    return;
+  }
+
+  if (
+    !fromUserId.startsWith('local:') ||
+    toUserId.startsWith('local:')
+  ) {
+    throw new Error('Identificadores de migração inválidos.');
+  }
+
+  const db = await getDatabase();
+
+  await db.withTransactionAsync(async () => {
+    const rows = await db.getAllAsync<any>(
+      'SELECT * FROM movies WHERE userId = ?;',
+      [fromUserId]
+    );
+
+    for (const row of rows) {
+      const movie = mapRow(row);
+
+      await db.runAsync(
+        `INSERT INTO movies (
+          localId,
+          movieId,
+          userId,
+          title,
+          year,
+          thumbUrl,
+          posterUrl,
+          overview,
+          syncStatus,
+          updatedAt
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(userId, movieId) DO UPDATE SET
+          title = excluded.title,
+          year = excluded.year,
+          thumbUrl = excluded.thumbUrl,
+          posterUrl = excluded.posterUrl,
+          overview = excluded.overview,
+          syncStatus = excluded.syncStatus,
+          updatedAt = excluded.updatedAt
+        WHERE excluded.updatedAt >= movies.updatedAt;`,
+        [
+          Crypto.randomUUID(),
+          movie.id,
+          toUserId,
+          movie.title,
+          movie.year,
+          movie.thumbUrl,
+          movie.posterUrl,
+          movie.overview,
+          movie.syncStatus === 'deleted'
+            ? 'deleted'
+            : 'pending',
+          movie.updatedAt,
+        ]
+      );
+    }
+
+    // Remove os registros antigos somente após a transferência.
+    await db.runAsync(
+      'DELETE FROM movies WHERE userId = ?;',
+      [fromUserId]
+    );
+  });
 }
