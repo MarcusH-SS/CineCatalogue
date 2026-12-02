@@ -46,6 +46,21 @@ async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
   return databasePromise;
 }
 
+function mapRow(row: any): LocalMovie {
+  return {
+    localId: row.localId,
+    userId: row.userId,
+    id: row.movieId,
+    title: row.title,
+    year: row.year,
+    thumbUrl: row.thumbUrl,
+    posterUrl: row.posterUrl,
+    overview: row.overview,
+    syncStatus: row.syncStatus,
+    updatedAt: row.updatedAt,
+  };
+}
+
 export async function initLocalMoviesDB(): Promise<void> {
   await getDatabase();
 }
@@ -94,6 +109,10 @@ export async function listMovies(
      ORDER BY updatedAt DESC;`,
     [userId]
   );
+
+  return rows.map(mapRow);
+}
+
 export async function listMoviesForSync(
   userId: string
 ): Promise<LocalMovie[]> {
@@ -106,31 +125,7 @@ export async function listMoviesForSync(
     [userId]
   );
 
-  return rows.map((row) => ({
-    localId: row.localId,
-    userId: row.userId,
-    id: row.movieId,
-    title: row.title,
-    year: row.year,
-    thumbUrl: row.thumbUrl,
-    posterUrl: row.posterUrl,
-    overview: row.overview,
-    syncStatus: row.syncStatus,
-    updatedAt: row.updatedAt,
-  }));
-}
-  return rows.map((row) => ({
-    localId: row.localId,
-    userId: row.userId,
-    id: row.movieId,
-    title: row.title,
-    year: row.year,
-    thumbUrl: row.thumbUrl,
-    posterUrl: row.posterUrl,
-    overview: row.overview,
-    syncStatus: row.syncStatus,
-    updatedAt: row.updatedAt,
-  }));
+  return rows.map(mapRow);
 }
 
 export async function updateMovie(
@@ -182,8 +177,10 @@ export async function deleteMovie(
       syncStatus = 'deleted', updatedAt = ?
      WHERE localId = ? AND userId = ?;`,
     [Date.now(), localId, userId]
-  );  
-  export async function permanentlyDeleteMovie(
+  );
+}
+
+export async function permanentlyDeleteMovie(
   localId: string,
   userId: string
 ): Promise<void> {
@@ -193,5 +190,4 @@ export async function deleteMovie(
     'DELETE FROM movies WHERE localId = ? AND userId = ?;',
     [localId, userId]
   );
-}
 }
