@@ -60,7 +60,7 @@ function mapRow(row: any): LocalMovie {
   };
 }
 
-// Inicializa o banco local de filmes.
+// Inicializa o banco local.
 export async function initLocalMoviesDB(): Promise<void> {
   await getDatabase();
 }
@@ -73,9 +73,10 @@ export async function insertMovie(
   const db = await getDatabase();
 
   await db.runAsync(
-    `INSERT INTO movies
-    (localId, movieId, userId, title, year, thumbUrl,
-     posterUrl, overview, syncStatus, updatedAt)
+    `INSERT INTO movies (
+      localId, movieId, userId, title, year,
+      thumbUrl, posterUrl, overview, syncStatus, updatedAt
+    )
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
     ON CONFLICT(userId, movieId) DO UPDATE SET
       title = excluded.title,
@@ -84,7 +85,7 @@ export async function insertMovie(
       posterUrl = excluded.posterUrl,
       overview = excluded.overview,
       syncStatus = 'pending',
-      updatedAt = excluded.updatedAt;`,
+      updatedAt = MAX(movies.updatedAt + 1, excluded.updatedAt);`,
     [
       Crypto.randomUUID(),
       movie.id,
@@ -107,7 +108,8 @@ export async function listMovies(
 
   const rows = await db.getAllAsync<any>(
     `SELECT * FROM movies
-     WHERE userId = ? AND syncStatus != 'deleted'
+     WHERE userId = ?
+       AND syncStatus != 'deleted'
      ORDER BY updatedAt DESC;`,
     [userId]
   );
@@ -115,7 +117,7 @@ export async function listMovies(
   return rows.map(mapRow);
 }
 
-// Lista todos os filmes, incluindo exclusões pendentes.
+// Lista todos os registros para sincronização.
 export async function listMoviesForSync(
   userId: string
 ): Promise<LocalMovie[]> {
@@ -131,7 +133,7 @@ export async function listMoviesForSync(
   return rows.map(mapRow);
 }
 
-// UPDATE - Atualiza os dados de um filme.
+// UPDATE - Edita um filme.
 export async function updateMovie(
   localId: string,
   userId: string,
@@ -139,11 +141,18 @@ export async function updateMovie(
 ): Promise<void> {
   const db = await getDatabase();
 
-  await db.runAsync(
+  const result = await db.runAsync(
     `UPDATE movies SET
-      title = ?, year = ?, thumbUrl = ?, posterUrl = ?,
-      overview = ?, syncStatus = 'pending', updatedAt = ?
-     WHERE localId = ? AND userId = ?;`,
+      title = ?,
+      year = ?,
+      thumbUrl = ?,
+      posterUrl = ?,
+      overview = ?,
+      syncStatus = 'pending',
+      updatedAt = MAX(updatedAt + 1, ?)
+     WHERE localId = ?
+       AND userId = ?
+       AND syncStatus != 'deleted';`,
     [
       movie.title,
       movie.year,
@@ -155,20 +164,31 @@ export async function updateMovie(
       userId,
     ]
   );
+
+  if (result.changes === 0) {
+    throw new Error('Filme não encontrado para edição.');
+  }
 }
 
-// Marca um filme como sincronizado.
+// Marca como sincronizado somente se a versão não mudou.
 export async function markMovieSynced(
   localId: string,
-  userId: string
-): Promise<void> {
+  userId: string,
+  expectedUpdatedAt: number
+): Promise<boolean> {
   const db = await getDatabase();
 
-  await db.runAsync(
-    `UPDATE movies SET syncStatus = 'synced'
-     WHERE localId = ? AND userId = ?;`,
-    [localId, userId]
+  const result = await db.runAsync(
+    `UPDATE movies
+     SET syncStatus = 'synced'
+     WHERE localId = ?
+       AND userId = ?
+       AND updatedAt = ?
+       AND syncStatus = 'pending';`,
+    [localId, userId, expectedUpdatedAt]
   );
+
+  return result.changes > 0;
 }
 
 // DELETE - Marca um filme para exclusão.
@@ -180,26 +200,63 @@ export async function deleteMovie(
 
   await db.runAsync(
     `UPDATE movies SET
-      syncStatus = 'deleted', updatedAt = ?
-     WHERE localId = ? AND userId = ?;`,
+      syncStatus = 'deleted',
+      updatedAt = MAX(updatedAt + 1, ?)
+     WHERE localId = ?
+       AND userId = ?;`,
     [Date.now(), localId, userId]
   );
 }
 
-// Remove definitivamente um filme após sincronização.
+// Remove definitivamente somente a versão excluída.
 export async function permanentlyDeleteMovie(
   localId: string,
-  userId: string
+  userId: string,
+  expectedUpdatedAt: number
+): Promise<boolean> {
+  const db = await getDatabase();
+
+  const result = await db.runAsync(
+    `DELETE FROM movies
+     WHERE localId = ?
+       AND userId = ?
+       AND updatedAt = ?
+       AND syncStatus = 'deleted';`,
+    [localId, userId, expectedUpdatedAt]
+  );
+
+  return result.changes > 0;
+}
+
+// Importa um filme da nuvem sem sobrescrever alterações locais.
+export async function importCloudMovie(
+  userId: string,
+  movie: Movie
 ): Promise<void> {
   const db = await getDatabase();
 
   await db.runAsync(
-    'DELETE FROM movies WHERE localId = ? AND userId = ?;',
-    [localId, userId]
+    `INSERT INTO movies (
+      localId, movieId, userId, title, year,
+      thumbUrl, posterUrl, overview, syncStatus, updatedAt
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?)
+    ON CONFLICT(userId, movieId) DO NOTHING;`,
+    [
+      Crypto.randomUUID(),
+      movie.id,
+      userId,
+      movie.title,
+      movie.year,
+      movie.thumbUrl ?? null,
+      movie.posterUrl ?? null,
+      movie.overview ?? '',
+      Date.now(),
+    ]
   );
 }
 
-// Transfere os filmes de uma conta offline para o Firebase.
+// Transfere os filmes da conta offline para o Firebase.
 export async function migrateMoviesUserId(
   fromUserId: string,
   toUserId: string
@@ -232,16 +289,8 @@ export async function migrateMoviesUserId(
 
       await db.runAsync(
         `INSERT INTO movies (
-          localId,
-          movieId,
-          userId,
-          title,
-          year,
-          thumbUrl,
-          posterUrl,
-          overview,
-          syncStatus,
-          updatedAt
+          localId, movieId, userId, title, year,
+          thumbUrl, posterUrl, overview, syncStatus, updatedAt
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(userId, movieId) DO UPDATE SET
@@ -251,7 +300,7 @@ export async function migrateMoviesUserId(
           posterUrl = excluded.posterUrl,
           overview = excluded.overview,
           syncStatus = excluded.syncStatus,
-          updatedAt = excluded.updatedAt
+          updatedAt = MAX(movies.updatedAt + 1, excluded.updatedAt)
         WHERE excluded.updatedAt >= movies.updatedAt;`,
         [
           Crypto.randomUUID(),
@@ -270,7 +319,6 @@ export async function migrateMoviesUserId(
       );
     }
 
-    // Remove os registros antigos somente após a transferência.
     await db.runAsync(
       'DELETE FROM movies WHERE userId = ?;',
       [fromUserId]
