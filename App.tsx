@@ -22,9 +22,14 @@ import {
   LocalUser,
   loginOffline,
   saveUserLocally,
+  linkLocalUserToFirebase,
 } from './src/services/sqliteAuth';
 
-import { initLocalMoviesDB } from './src/services/sqliteMovies';
+import {
+  initLocalMoviesDB,
+  migrateMoviesUserId,
+} from './src/services/sqliteMovies';
+
 import { syncMovies } from './src/services/moviesSync';
 
 import { colors } from './src/theme';
@@ -45,7 +50,7 @@ export default function App() {
   const [initializationError, setInitializationError] =
     useState<string | null>(null);
 
-  // Inicializa os bancos locais e verifica a sessão Firebase.
+  // Inicializa os bancos locais e verifica a sessão.
   useEffect(() => {
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
@@ -93,7 +98,7 @@ export default function App() {
   useEffect(() => {
     const userId = user?.uid;
 
-    if (!userId) return;
+    if (!userId || loading) return;
 
     let cancelled = false;
 
@@ -115,10 +120,8 @@ export default function App() {
       }
     }
 
-    // Sincroniza ao entrar na conta.
     void synchronize();
 
-    // Sincroniza quando a conexão retornar.
     const subscription = Network.addNetworkStateListener(
       (state) => {
         if (
@@ -134,15 +137,51 @@ export default function App() {
       cancelled = true;
       subscription.remove();
     };
-  }, [user?.uid]);
+  }, [user?.uid, loading]);
 
-  // Verifica a conexão com a internet.
+  // Verifica a conexão.
   async function checkIsOnline(): Promise<boolean> {
     const state = await Network.getNetworkStateAsync();
 
     return Boolean(
       state.isConnected &&
       state.isInternetReachable !== false
+    );
+  }
+
+  // Vincula a conta local após autenticação no Firebase.
+  async function linkOfflineAccount(
+    localAccount: LocalUser | null,
+    firebaseUser: User
+  ): Promise<void> {
+    if (!localAccount) return;
+
+    if (
+      localAccount.uid &&
+      localAccount.uid !== firebaseUser.uid
+    ) {
+      throw new Error(
+        'Esta conta local está vinculada a outro usuário.'
+      );
+    }
+
+    if (
+      localAccount.email.toLowerCase() !==
+      firebaseUser.email?.toLowerCase()
+    ) {
+      throw new Error(
+        'Os e-mails das contas não correspondem.'
+      );
+    }
+
+    await migrateMoviesUserId(
+      `local:${localAccount.id}`,
+      firebaseUser.uid
+    );
+
+    await linkLocalUserToFirebase(
+      localAccount.id,
+      firebaseUser.uid
     );
   }
 
@@ -154,21 +193,45 @@ export default function App() {
   ) {
     const isOnline = await checkIsOnline();
 
-    if (isOnline) {
-      await registerUser(name, email, password);
+    const localAccount = await loginOffline(
+      email,
+      password
+    );
 
-      await saveUserLocally(
+    if (isOnline) {
+      const firebaseUser = await registerUser(
         name,
         email,
-        password,
-        auth.currentUser?.uid ?? null,
-        1
+        password
       );
+
+      try {
+        await linkOfflineAccount(
+          localAccount,
+          firebaseUser
+        );
+
+        await saveUserLocally(
+          name,
+          email,
+          password,
+          firebaseUser.uid,
+          1
+        );
+      } catch (error) {
+        await signOut(auth);
+        throw error;
+      }
 
       return;
     }
 
-    // Cadastro offline.
+    if (localAccount) {
+      setOfflineUser(localAccount);
+      return;
+    }
+
+    // Cadastro exclusivamente offline.
     await saveUserLocally(
       name,
       email,
@@ -177,7 +240,10 @@ export default function App() {
       0
     );
 
-    const created = await loginOffline(email, password);
+    const created = await loginOffline(
+      email,
+      password
+    );
 
     setOfflineUser(created);
   }
@@ -189,30 +255,51 @@ export default function App() {
   ) {
     const isOnline = await checkIsOnline();
 
-    if (isOnline) {
-      try {
-        await loginUser(email, password);
-
-        await saveUserLocally(
-          auth.currentUser?.displayName || email.split('@')[0],
-          email,
-          password,
-          auth.currentUser?.uid ?? null,
-          1
-        );
-
-        return;
-      } catch (error: any) {
-        if (error?.code !== 'auth/network-request-failed') {
-          throw error;
-        }
-      }
-    }
-
     const localAccount = await loginOffline(
       email,
       password
     );
+
+    if (isOnline) {
+      let firebaseUser: User;
+
+      try {
+        firebaseUser = await loginUser(
+          email,
+          password
+        );
+      } catch (error: any) {
+        if (
+          error?.code === 'auth/network-request-failed' &&
+          localAccount
+        ) {
+          setOfflineUser(localAccount);
+          return;
+        }
+
+        throw error;
+      }
+
+      try {
+        await linkOfflineAccount(
+          localAccount,
+          firebaseUser
+        );
+
+        await saveUserLocally(
+          firebaseUser.displayName || email.split('@')[0],
+          email,
+          password,
+          firebaseUser.uid,
+          1
+        );
+      } catch (error) {
+        await signOut(auth);
+        throw error;
+      }
+
+      return;
+    }
 
     if (!localAccount) {
       throw new Error(
@@ -231,6 +318,7 @@ export default function App() {
 
     setOfflineUser(null);
     setLoggedScreen('home');
+    setCurrentScreen('login');
   }
 
   // Erro de inicialização.
