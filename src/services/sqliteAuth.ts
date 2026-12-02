@@ -38,7 +38,7 @@ function getDatabase(): Promise<SQLite.SQLiteDatabase> {
   return databasePromise;
 }
 
-// Inicializa o banco de autenticação local.
+// Inicializa o banco local.
 export async function initLocalAuthDB(): Promise<void> {
   await getDatabase();
 }
@@ -47,37 +47,64 @@ export async function initLocalAuthDB(): Promise<void> {
 async function hashPassword(password: string): Promise<string> {
   return await Crypto.digestStringAsync(
     Crypto.CryptoDigestAlgorithm.SHA256,
-    password.trim()
+    password
   );
 }
 
-// Salva ou atualiza o usuário no SQLite.
+// Salva ou atualiza uma conta local.
 export async function saveUserLocally(
   name: string,
   email: string,
   password: string,
   uid: string | null = null,
   synced: number = 1
-) {
-  const passwordHash = await hashPassword(password);
+): Promise<void> {
   const normalizedEmail = email.trim().toLowerCase();
+  const passwordHash = await hashPassword(password);
 
   const db = await getDatabase();
 
-  await db.runAsync(
+  // Cadastro exclusivamente offline.
+  // Não permite sobrescrever contas existentes.
+  if (!uid) {
+    const result = await db.runAsync(
+      `INSERT INTO users (
+        uid, name, email, passwordHash, synced
+      )
+      VALUES (NULL, ?, ?, ?, 0)
+      ON CONFLICT(email) DO NOTHING;`,
+      [
+        name.trim(),
+        normalizedEmail,
+        passwordHash,
+      ]
+    );
+
+    if (result.changes === 0) {
+      throw new Error(
+        'Já existe uma conta local com este e-mail. Utilize a tela de login.'
+      );
+    }
+
+    return;
+  }
+
+  // Atualização de uma conta autenticada no Firebase.
+  const result = await db.runAsync(
     `INSERT INTO users (
-      uid,
-      name,
-      email,
-      passwordHash,
-      synced
+      uid, name, email, passwordHash, synced
     )
     VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(email) DO UPDATE SET
-      uid = COALESCE(excluded.uid, users.uid),
+      uid = excluded.uid,
       name = excluded.name,
       passwordHash = excluded.passwordHash,
-      synced = excluded.synced;`,
+      synced = excluded.synced
+    WHERE users.uid = excluded.uid
+       OR (
+         users.uid IS NULL
+         AND users.passwordHash = excluded.passwordHash
+       );`,
     [
       uid,
       name.trim(),
@@ -86,15 +113,21 @@ export async function saveUserLocally(
       synced,
     ]
   );
+
+  if (result.changes === 0) {
+    throw new Error(
+      'Não foi possível atualizar a conta local com segurança.'
+    );
+  }
 }
 
-// Realiza a autenticação offline.
+// Realiza o login offline.
 export async function loginOffline(
   email: string,
   password: string
 ): Promise<LocalUser | null> {
-  const passwordHash = await hashPassword(password);
   const normalizedEmail = email.trim().toLowerCase();
+  const passwordHash = await hashPassword(password);
 
   const db = await getDatabase();
 
@@ -108,7 +141,7 @@ export async function loginOffline(
   return user ?? null;
 }
 
-// Vincula uma conta local a uma conta autenticada no Firebase.
+// Vincula uma conta local ao Firebase.
 export async function linkLocalUserToFirebase(
   localUserId: number,
   firebaseUid: string
@@ -120,7 +153,11 @@ export async function linkLocalUserToFirebase(
      SET uid = ?, synced = 1
      WHERE id = ?
        AND (uid IS NULL OR uid = ?);`,
-    [firebaseUid, localUserId, firebaseUid]
+    [
+      firebaseUid,
+      localUserId,
+      firebaseUid,
+    ]
   );
 
   if (result.changes === 0) {
