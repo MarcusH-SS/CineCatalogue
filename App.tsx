@@ -16,12 +16,16 @@ import { FavoritesScreen } from './src/screens/FavoritesScreen';
 
 import { auth } from './src/services/firebase';
 import { loginUser, registerUser } from './src/services/auth';
+
 import {
   initLocalAuthDB,
   LocalUser,
   loginOffline,
   saveUserLocally,
 } from './src/services/sqliteAuth';
+
+import { initLocalMoviesDB } from './src/services/sqliteMovies';
+import { syncMovies } from './src/services/moviesSync';
 
 import { colors } from './src/theme';
 
@@ -30,14 +34,18 @@ export default function App() {
     'login' | 'register'
   >('login');
 
-  const [loggedScreen, setLoggedScreen] = useState<'home' | 'favorites'>('home');
+  const [loggedScreen, setLoggedScreen] = useState<
+    'home' | 'favorites'
+  >('home');
 
   const [user, setUser] = useState<User | null>(null);
   const [offlineUser, setOfflineUser] = useState<LocalUser | null>(null);
   const [loading, setLoading] = useState(true);
-  const [initializationError, setInitializationError] = useState<string | null>(null);
 
-  // Inicializa o SQLite e verifica automaticamente se existe sessão ativa no Firebase
+  const [initializationError, setInitializationError] =
+    useState<string | null>(null);
+
+  // Inicializa os bancos locais e verifica a sessão Firebase.
   useEffect(() => {
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
@@ -45,22 +53,30 @@ export default function App() {
     async function initialize() {
       try {
         await initLocalAuthDB();
+        await initLocalMoviesDB();
+
         if (cancelled) return;
 
         unsubscribe = onAuthStateChanged(auth, (currentUser) => {
           setUser(currentUser);
+
           if (currentUser) {
             setOfflineUser(null);
           } else {
             setLoggedScreen('home');
           }
+
           setLoading(false);
         });
       } catch (error) {
         if (cancelled) return;
+
         setInitializationError(
-          error instanceof Error ? error.message : 'Erro desconhecido.'
+          error instanceof Error
+            ? error.message
+            : 'Erro desconhecido.'
         );
+
         setLoading(false);
       }
     }
@@ -73,13 +89,64 @@ export default function App() {
     };
   }, []);
 
-  // Verifica se há internet disponível
+  // Sincronização automática dos favoritos.
+  useEffect(() => {
+    const userId = user?.uid;
+
+    if (!userId) return;
+
+    let cancelled = false;
+
+    async function synchronize() {
+      try {
+        const state = await Network.getNetworkStateAsync();
+
+        if (
+          !cancelled &&
+          auth.currentUser?.uid === userId &&
+          state.isConnected &&
+          state.isInternetReachable !== false
+        ) {
+          await syncMovies(userId);
+          console.log('Favoritos sincronizados com Firebase.');
+        }
+      } catch (error) {
+        console.warn('Sincronização pendente:', error);
+      }
+    }
+
+    // Sincroniza ao entrar na conta.
+    void synchronize();
+
+    // Sincroniza quando a conexão retornar.
+    const subscription = Network.addNetworkStateListener(
+      (state) => {
+        if (
+          state.isConnected &&
+          state.isInternetReachable !== false
+        ) {
+          void synchronize();
+        }
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      subscription.remove();
+    };
+  }, [user?.uid]);
+
+  // Verifica a conexão com a internet.
   async function checkIsOnline(): Promise<boolean> {
     const state = await Network.getNetworkStateAsync();
-    return Boolean(state.isConnected && state.isInternetReachable !== false);
+
+    return Boolean(
+      state.isConnected &&
+      state.isInternetReachable !== false
+    );
   }
 
-  // Cadastro híbrido (Firebase + cache local no SQLite)
+  // Cadastro híbrido.
   async function handleRegister(
     name: string,
     email: string,
@@ -89,6 +156,7 @@ export default function App() {
 
     if (isOnline) {
       await registerUser(name, email, password);
+
       await saveUserLocally(
         name,
         email,
@@ -96,22 +164,35 @@ export default function App() {
         auth.currentUser?.uid ?? null,
         1
       );
+
       return;
     }
 
-    // Cadastro offline local
-    await saveUserLocally(name, email, password, null, 0);
+    // Cadastro offline.
+    await saveUserLocally(
+      name,
+      email,
+      password,
+      null,
+      0
+    );
+
     const created = await loginOffline(email, password);
+
     setOfflineUser(created);
   }
 
-  // Login híbrido (Firebase com fallback para SQLite)
-  async function handleLogin(email: string, password: string) {
+  // Login híbrido.
+  async function handleLogin(
+    email: string,
+    password: string
+  ) {
     const isOnline = await checkIsOnline();
 
     if (isOnline) {
       try {
         await loginUser(email, password);
+
         await saveUserLocally(
           auth.currentUser?.displayName || email.split('@')[0],
           email,
@@ -119,6 +200,7 @@ export default function App() {
           auth.currentUser?.uid ?? null,
           1
         );
+
         return;
       } catch (error: any) {
         if (error?.code !== 'auth/network-request-failed') {
@@ -127,7 +209,11 @@ export default function App() {
       }
     }
 
-    const localAccount = await loginOffline(email, password);
+    const localAccount = await loginOffline(
+      email,
+      password
+    );
+
     if (!localAccount) {
       throw new Error(
         'Sem conexão com a internet e nenhuma conta local encontrada para essas credenciais.'
@@ -137,8 +223,9 @@ export default function App() {
     setOfflineUser(localAccount);
   }
 
+  // Encerra a sessão.
   async function handleLogout() {
-    if (user) {
+    if (auth.currentUser) {
       await signOut(auth);
     }
 
@@ -146,21 +233,27 @@ export default function App() {
     setLoggedScreen('home');
   }
 
+  // Erro de inicialização.
   if (initializationError) {
     return (
       <View style={styles.loadingContainer}>
         <Text style={styles.loadingText}>
-          Não foi possível inicializar o banco de dados local: {initializationError}
+          Não foi possível inicializar o banco de dados local:
+          {' '}{initializationError}
         </Text>
       </View>
     );
   }
 
-  // Enquanto o Firebase verifica a sessão
+  // Tela de carregamento.
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color={colors.accent} />
+        <ActivityIndicator
+          size="large"
+          color={colors.accent}
+        />
+
         <Text style={styles.loadingText}>
           Verificando sua conta...
         </Text>
@@ -168,9 +261,12 @@ export default function App() {
     );
   }
 
-  // Se existir usuário autenticado (online ou offline), alterna entre Favoritos e Home
+  // Usuário autenticado online ou offline.
   if (user || offlineUser) {
-    const activeUserId = user?.uid ?? offlineUser?.uid ?? null;
+    const activeUserId =
+      user?.uid ??
+      offlineUser?.uid ??
+      (offlineUser ? `local:${offlineUser.id}` : null);
 
     if (loggedScreen === 'favorites') {
       return (
@@ -190,7 +286,7 @@ export default function App() {
     );
   }
 
-  // Tela de cadastro
+  // Tela de cadastro.
   if (currentScreen === 'register') {
     return (
       <RegisterScreen
@@ -200,7 +296,7 @@ export default function App() {
     );
   }
 
-  // Tela de login
+  // Tela de login.
   return (
     <LoginScreen
       onLogin={handleLogin}
@@ -216,6 +312,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
+
   loadingText: {
     color: colors.text,
     marginTop: 15,
