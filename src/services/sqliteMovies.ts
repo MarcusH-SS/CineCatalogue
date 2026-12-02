@@ -94,7 +94,31 @@ export async function listMovies(
      ORDER BY updatedAt DESC;`,
     [userId]
   );
+export async function listMoviesForSync(
+  userId: string
+): Promise<LocalMovie[]> {
+  const db = await getDatabase();
 
+  const rows = await db.getAllAsync<any>(
+    `SELECT * FROM movies
+     WHERE userId = ?
+     ORDER BY updatedAt DESC;`,
+    [userId]
+  );
+
+  return rows.map((row) => ({
+    localId: row.localId,
+    userId: row.userId,
+    id: row.movieId,
+    title: row.title,
+    year: row.year,
+    thumbUrl: row.thumbUrl,
+    posterUrl: row.posterUrl,
+    overview: row.overview,
+    syncStatus: row.syncStatus,
+    updatedAt: row.updatedAt,
+  }));
+}
   return rows.map((row) => ({
     localId: row.localId,
     userId: row.userId,
@@ -158,5 +182,16 @@ export async function deleteMovie(
       syncStatus = 'deleted', updatedAt = ?
      WHERE localId = ? AND userId = ?;`,
     [Date.now(), localId, userId]
+  );  
+  export async function permanentlyDeleteMovie(
+  localId: string,
+  userId: string
+): Promise<void> {
+  const db = await getDatabase();
+
+  await db.runAsync(
+    'DELETE FROM movies WHERE localId = ? AND userId = ?;',
+    [localId, userId]
   );
+}
 }
