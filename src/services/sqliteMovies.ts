@@ -1,14 +1,11 @@
 
 import * as SQLite from 'expo-sqlite';
 import * as Crypto from 'expo-crypto';
+import { Movie } from '../types/movie';
 
-export interface LocalMovie {
-  id: string;
-  movieId: number;
+export interface LocalMovie extends Movie {
+  localId: string;
   userId: string;
-  title: string;
-  year: string | null;
-  overview: string | null;
   syncStatus: 'pending' | 'synced' | 'deleted';
   updatedAt: number;
 }
@@ -21,14 +18,17 @@ async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
       .then(async (db) => {
         await db.execAsync(`
           CREATE TABLE IF NOT EXISTS movies (
-            id TEXT PRIMARY KEY NOT NULL,
+            localId TEXT PRIMARY KEY NOT NULL,
             movieId INTEGER NOT NULL,
             userId TEXT NOT NULL,
             title TEXT NOT NULL,
             year TEXT,
+            thumbUrl TEXT,
+            posterUrl TEXT,
             overview TEXT,
             syncStatus TEXT NOT NULL DEFAULT 'pending',
-            updatedAt INTEGER NOT NULL
+            updatedAt INTEGER NOT NULL,
+            UNIQUE(userId, movieId)
           );
 
           CREATE INDEX IF NOT EXISTS idx_movies_user
@@ -52,41 +52,35 @@ export async function initLocalMoviesDB(): Promise<void> {
 
 export async function insertMovie(
   userId: string,
-  movieId: number,
-  title: string,
-  year: string | null = null,
-  overview: string | null = null
-): Promise<LocalMovie> {
+  movie: Movie
+): Promise<void> {
   const db = await getDatabase();
-
-  const movie: LocalMovie = {
-    id: Crypto.randomUUID(),
-    movieId,
-    userId,
-    title: title.trim(),
-    year,
-    overview,
-    syncStatus: 'pending',
-    updatedAt: Date.now(),
-  };
 
   await db.runAsync(
     `INSERT INTO movies
-    (id, movieId, userId, title, year, overview, syncStatus, updatedAt)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+    (localId, movieId, userId, title, year, thumbUrl,
+     posterUrl, overview, syncStatus, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+    ON CONFLICT(userId, movieId) DO UPDATE SET
+      title = excluded.title,
+      year = excluded.year,
+      thumbUrl = excluded.thumbUrl,
+      posterUrl = excluded.posterUrl,
+      overview = excluded.overview,
+      syncStatus = 'pending',
+      updatedAt = excluded.updatedAt;`,
     [
+      Crypto.randomUUID(),
       movie.id,
-      movie.movieId,
-      movie.userId,
+      userId,
       movie.title,
       movie.year,
+      movie.thumbUrl,
+      movie.posterUrl,
       movie.overview,
-      movie.syncStatus,
-      movie.updatedAt,
+      Date.now(),
     ]
   );
-
-  return movie;
 }
 
 export async function listMovies(
@@ -94,42 +88,75 @@ export async function listMovies(
 ): Promise<LocalMovie[]> {
   const db = await getDatabase();
 
-  return db.getAllAsync<LocalMovie>(
+  const rows = await db.getAllAsync<any>(
     `SELECT * FROM movies
      WHERE userId = ? AND syncStatus != 'deleted'
      ORDER BY updatedAt DESC;`,
     [userId]
   );
+
+  return rows.map((row) => ({
+    localId: row.localId,
+    userId: row.userId,
+    id: row.movieId,
+    title: row.title,
+    year: row.year,
+    thumbUrl: row.thumbUrl,
+    posterUrl: row.posterUrl,
+    overview: row.overview,
+    syncStatus: row.syncStatus,
+    updatedAt: row.updatedAt,
+  }));
 }
 
 export async function updateMovie(
-  id: string,
+  localId: string,
   userId: string,
-  title: string,
-  year: string | null,
-  overview: string | null
+  movie: Movie
 ): Promise<void> {
   const db = await getDatabase();
 
   await db.runAsync(
-    `UPDATE movies
-     SET title = ?, year = ?, overview = ?,
-         syncStatus = 'pending', updatedAt = ?
-     WHERE id = ? AND userId = ?;`,
-    [title.trim(), year, overview, Date.now(), id, userId]
+    `UPDATE movies SET
+      title = ?, year = ?, thumbUrl = ?, posterUrl = ?,
+      overview = ?, syncStatus = 'pending', updatedAt = ?
+     WHERE localId = ? AND userId = ?;`,
+    [
+      movie.title,
+      movie.year,
+      movie.thumbUrl,
+      movie.posterUrl,
+      movie.overview,
+      Date.now(),
+      localId,
+      userId,
+    ]
   );
 }
 
-export async function deleteMovie(
-  id: string,
+export async function markMovieSynced(
+  localId: string,
   userId: string
 ): Promise<void> {
   const db = await getDatabase();
 
   await db.runAsync(
-    `UPDATE movies
-     SET syncStatus = 'deleted', updatedAt = ?
-     WHERE id = ? AND userId = ?;`,
-    [Date.now(), id, userId]
+    `UPDATE movies SET syncStatus = 'synced'
+     WHERE localId = ? AND userId = ?;`,
+    [localId, userId]
+  );
+}
+
+export async function deleteMovie(
+  localId: string,
+  userId: string
+): Promise<void> {
+  const db = await getDatabase();
+
+  await db.runAsync(
+    `UPDATE movies SET
+      syncStatus = 'deleted', updatedAt = ?
+     WHERE localId = ? AND userId = ?;`,
+    [Date.now(), localId, userId]
   );
 }
