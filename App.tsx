@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
+
 import {
   ActivityIndicator,
   StyleSheet,
@@ -7,7 +8,12 @@ import {
 } from 'react-native';
 
 import * as Network from 'expo-network';
-import { onAuthStateChanged, signOut, User } from 'firebase/auth';
+
+import {
+  onAuthStateChanged,
+  signOut,
+  User,
+} from 'firebase/auth';
 
 import LoginScreen from './src/screens/LoginScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
@@ -15,7 +21,11 @@ import HomeScreen from './src/screens/HomeScreen';
 import { FavoritesScreen } from './src/screens/FavoritesScreen';
 
 import { auth } from './src/services/firebase';
-import { loginUser, registerUser } from './src/services/auth';
+
+import {
+  loginUser,
+  registerUser,
+} from './src/services/auth';
 
 import {
   initLocalAuthDB,
@@ -31,26 +41,30 @@ import {
 } from './src/services/sqliteMovies';
 
 import { syncMovies } from './src/services/moviesSync';
-
 import { colors } from './src/theme';
 
 export default function App() {
-  const [currentScreen, setCurrentScreen] = useState<
-    'login' | 'register'
-  >('login');
+  const [currentScreen, setCurrentScreen] =
+    useState<'login' | 'register'>('login');
 
-  const [loggedScreen, setLoggedScreen] = useState<
-    'home' | 'favorites'
-  >('home');
+  const [loggedScreen, setLoggedScreen] =
+    useState<'home' | 'favorites'>('home');
 
   const [user, setUser] = useState<User | null>(null);
-  const [offlineUser, setOfflineUser] = useState<LocalUser | null>(null);
+
+  const [offlineUser, setOfflineUser] =
+    useState<LocalUser | null>(null);
+
   const [loading, setLoading] = useState(true);
+
+  const [authBusy, setAuthBusy] = useState(false);
+
+  const authOperation = useRef(false);
 
   const [initializationError, setInitializationError] =
     useState<string | null>(null);
 
-  // Inicializa os bancos locais e verifica a sessão.
+  // Inicializa os bancos locais e observa o Firebase.
   useEffect(() => {
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
@@ -62,17 +76,22 @@ export default function App() {
 
         if (cancelled) return;
 
-        unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-          setUser(currentUser);
+        unsubscribe = onAuthStateChanged(
+          auth,
+          (currentUser) => {
+            if (!authOperation.current) {
+              setUser(currentUser);
 
-          if (currentUser) {
-            setOfflineUser(null);
-          } else {
-            setLoggedScreen('home');
+              if (currentUser) {
+                setOfflineUser(null);
+              } else {
+                setLoggedScreen('home');
+              }
+            }
+
+            setLoading(false);
           }
-
-          setLoading(false);
-        });
+        );
       } catch (error) {
         if (cancelled) return;
 
@@ -94,11 +113,11 @@ export default function App() {
     };
   }, []);
 
-  // Sincronização automática dos favoritos.
+  // Sincroniza automaticamente quando existe conexão.
   useEffect(() => {
     const userId = user?.uid;
 
-    if (!userId || loading) return;
+    if (!userId || loading || authBusy) return;
 
     let cancelled = false;
 
@@ -108,12 +127,12 @@ export default function App() {
 
         if (
           !cancelled &&
+          !authOperation.current &&
           auth.currentUser?.uid === userId &&
           state.isConnected &&
           state.isInternetReachable !== false
         ) {
           await syncMovies(userId);
-          console.log('Favoritos sincronizados com Firebase.');
         }
       } catch (error) {
         console.warn('Sincronização pendente:', error);
@@ -137,9 +156,9 @@ export default function App() {
       cancelled = true;
       subscription.remove();
     };
-  }, [user?.uid, loading]);
+  }, [user?.uid, loading, authBusy]);
 
-  // Verifica a conexão.
+  // Verifica a conexão com a internet.
   async function checkIsOnline(): Promise<boolean> {
     const state = await Network.getNetworkStateAsync();
 
@@ -149,7 +168,25 @@ export default function App() {
     );
   }
 
-  // Vincula a conta local após autenticação no Firebase.
+  // Controla o início de uma operação de autenticação.
+  function beginAuthOperation() {
+    if (authOperation.current) {
+      throw new Error(
+        'Já existe uma autenticação em andamento.'
+      );
+    }
+
+    authOperation.current = true;
+    setAuthBusy(true);
+  }
+
+  // Libera o aplicativo após a autenticação.
+  function finishAuthOperation() {
+    authOperation.current = false;
+    setAuthBusy(false);
+  }
+
+  // Vincula a conta offline à conta do Firebase.
   async function linkOfflineAccount(
     localAccount: LocalUser | null,
     firebaseUser: User
@@ -185,155 +222,206 @@ export default function App() {
     );
   }
 
-  // Cadastro híbrido.
+  // Conclui a autenticação online.
+  async function completeOnlineAuth(
+    firebaseUser: User,
+    localAccount: LocalUser | null,
+    name: string,
+    email: string,
+    password: string
+  ) {
+    try {
+      await linkOfflineAccount(
+        localAccount,
+        firebaseUser
+      );
+
+      await saveUserLocally(
+        name,
+        email,
+        password,
+        firebaseUser.uid,
+        1
+      );
+
+      setOfflineUser(null);
+      setLoggedScreen('home');
+      setUser(firebaseUser);
+    } catch (error) {
+      await signOut(auth);
+      setUser(null);
+      throw error;
+    }
+  }
+
+  // Cadastro online ou offline.
   async function handleRegister(
     name: string,
     email: string,
     password: string
   ) {
-    const isOnline = await checkIsOnline();
+    beginAuthOperation();
 
-    const localAccount = await loginOffline(
-      email,
-      password
-    );
+    try {
+      const isOnline = await checkIsOnline();
 
-    if (isOnline) {
-      const firebaseUser = await registerUser(
-        name,
+      const localAccount = await loginOffline(
         email,
         password
       );
 
-      try {
-        await linkOfflineAccount(
-          localAccount,
-          firebaseUser
-        );
-
-        await saveUserLocally(
+      if (isOnline) {
+        const firebaseUser = await registerUser(
           name,
           email,
-          password,
-          firebaseUser.uid,
-          1
+          password
         );
-      } catch (error) {
-        await signOut(auth);
-        throw error;
+
+        await completeOnlineAuth(
+          firebaseUser,
+          localAccount,
+          name,
+          email,
+          password
+        );
+
+        return;
       }
 
-      return;
+      if (localAccount) {
+        throw new Error(
+          'Esta conta já existe. Utilize a tela de login.'
+        );
+      }
+
+      await saveUserLocally(
+        name,
+        email,
+        password,
+        null,
+        0
+      );
+
+      const created = await loginOffline(
+        email,
+        password
+      );
+
+      if (!created) {
+        throw new Error(
+          'Não foi possível criar a conta local.'
+        );
+      }
+
+      setUser(null);
+      setOfflineUser(created);
+      setLoggedScreen('home');
+    } catch (error) {
+      if (auth.currentUser) {
+        await signOut(auth);
+      }
+
+      setUser(null);
+      throw error;
+    } finally {
+      finishAuthOperation();
     }
-
-    if (localAccount) {
-      setOfflineUser(localAccount);
-      return;
-    }
-
-    // Cadastro exclusivamente offline.
-    await saveUserLocally(
-      name,
-      email,
-      password,
-      null,
-      0
-    );
-
-    const created = await loginOffline(
-      email,
-      password
-    );
-
-    setOfflineUser(created);
   }
 
-  // Login híbrido.
+  // Login online ou offline.
   async function handleLogin(
     email: string,
     password: string
   ) {
-    const isOnline = await checkIsOnline();
+    beginAuthOperation();
 
-    const localAccount = await loginOffline(
-      email,
-      password
-    );
+    try {
+      const isOnline = await checkIsOnline();
 
-    if (isOnline) {
-      let firebaseUser: User;
+      const localAccount = await loginOffline(
+        email,
+        password
+      );
 
-      try {
-        firebaseUser = await loginUser(
+      if (isOnline) {
+        let firebaseUser: User;
+
+        try {
+          firebaseUser = await loginUser(
+            email,
+            password
+          );
+        } catch (error: any) {
+          if (
+            error?.code === 'auth/network-request-failed' &&
+            localAccount
+          ) {
+            setUser(null);
+            setOfflineUser(localAccount);
+            setLoggedScreen('home');
+            return;
+          }
+
+          throw error;
+        }
+
+        await completeOnlineAuth(
+          firebaseUser,
+          localAccount,
+          firebaseUser.displayName ||
+            email.split('@')[0],
           email,
           password
         );
-      } catch (error: any) {
-        if (
-          error?.code === 'auth/network-request-failed' &&
-          localAccount
-        ) {
-          setOfflineUser(localAccount);
-          return;
-        }
 
-        throw error;
+        return;
       }
 
-      try {
-        await linkOfflineAccount(
-          localAccount,
-          firebaseUser
+      if (!localAccount) {
+        throw new Error(
+          'Sem conexão com a internet e nenhuma conta local encontrada para essas credenciais.'
         );
-
-        await saveUserLocally(
-          firebaseUser.displayName || email.split('@')[0],
-          email,
-          password,
-          firebaseUser.uid,
-          1
-        );
-      } catch (error) {
-        await signOut(auth);
-        throw error;
       }
 
-      return;
+      setUser(null);
+      setOfflineUser(localAccount);
+      setLoggedScreen('home');
+    } finally {
+      finishAuthOperation();
     }
-
-    if (!localAccount) {
-      throw new Error(
-        'Sem conexão com a internet e nenhuma conta local encontrada para essas credenciais.'
-      );
-    }
-
-    setOfflineUser(localAccount);
   }
 
   // Encerra a sessão.
   async function handleLogout() {
-    if (auth.currentUser) {
-      await signOut(auth);
-    }
+    beginAuthOperation();
 
-    setOfflineUser(null);
-    setLoggedScreen('home');
-    setCurrentScreen('login');
+    try {
+      if (auth.currentUser) {
+        await signOut(auth);
+      }
+
+      setUser(null);
+      setOfflineUser(null);
+      setLoggedScreen('home');
+      setCurrentScreen('login');
+    } finally {
+      finishAuthOperation();
+    }
   }
 
-  // Erro de inicialização.
+  // Exibe erros de inicialização.
   if (initializationError) {
     return (
       <View style={styles.loadingContainer}>
         <Text style={styles.loadingText}>
-          Não foi possível inicializar o banco de dados local:
-          {' '}{initializationError}
+          Não foi possível inicializar o banco de dados
+          local: {initializationError}
         </Text>
       </View>
     );
   }
 
-  // Tela de carregamento.
+  // Aguarda a inicialização.
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
@@ -349,8 +437,8 @@ export default function App() {
     );
   }
 
-  // Usuário autenticado online ou offline.
-  if (user || offlineUser) {
+  // Área autenticada.
+  if ((user || offlineUser) && !authBusy) {
     const activeUserId =
       user?.uid ??
       offlineUser?.uid ??
@@ -367,10 +455,27 @@ export default function App() {
 
     return (
       <HomeScreen
-        onOpenFavorites={() => setLoggedScreen('favorites')}
-        onLogout={handleLogout}
         userId={activeUserId}
+        onOpenFavorites={() =>
+          setLoggedScreen('favorites')
+        }
+        onLogout={handleLogout}
       />
+    );
+  }
+
+  if (authBusy && (user || offlineUser)) {
+    return (
+      <View style={styles.loadingContainer}>
+        <ActivityIndicator
+          size="large"
+          color={colors.accent}
+        />
+
+        <Text style={styles.loadingText}>
+          Processando sua conta...
+        </Text>
+      </View>
     );
   }
 
@@ -399,11 +504,13 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
     justifyContent: 'center',
     alignItems: 'center',
+    padding: 20,
   },
 
   loadingText: {
     color: colors.text,
     marginTop: 15,
     fontSize: 14,
+    textAlign: 'center',
   },
 });
