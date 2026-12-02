@@ -12,8 +12,8 @@ import { Movie } from '../types/movie';
 
 import {
   listMovies,
-  updateMovie,
-  deleteMovie,
+  insertMovie,
+  markMovieSynced,
 } from './sqliteMovies';
 
 export async function syncMovies(userId: string): Promise<void> {
@@ -28,57 +28,47 @@ export async function syncMovies(userId: string): Promise<void> {
 
   const localMovies = await listMovies(userId);
 
+  // 1. Envia para o Firebase os filmes novos ou alterados localmente.
   for (const local of localMovies) {
     const movieRef = doc(
       db,
       `users/${userId}/favorites`,
-      String(local.movieId)
+      String(local.id)
     );
 
     if (local.syncStatus === 'deleted') {
       await deleteDoc(movieRef);
-      await deleteMovie(local.id, userId);
       continue;
     }
 
     if (local.syncStatus === 'pending') {
       const movie: Movie = {
-        id: local.movieId,
+        id: local.id,
         title: local.title,
         year: local.year,
-        overview: local.overview ?? '',
-        thumbUrl: null,
-        posterUrl: null,
+        thumbUrl: local.thumbUrl,
+        posterUrl: local.posterUrl,
+        overview: local.overview,
       };
 
       await setDoc(movieRef, movie);
-
-      await updateMovie(
-        local.id,
-        userId,
-        local.title,
-        local.year,
-        local.overview
-      );
-
-      continue;
+      await markMovieSynced(local.localId, userId);
     }
   }
 
+  // 2. Baixa do Firebase os filmes que ainda não existem localmente.
   for (const movie of cloudMovies) {
     const alreadyLocal = localMovies.some(
-      (local) => local.movieId === movie.id
+      (local) => local.id === movie.id
     );
 
     if (!alreadyLocal) {
-      const { insertMovie } = await import('./sqliteMovies');
-
-      await insertMovie(
-        userId,
-        movie.id,
-        movie.title,
-        movie.year,
-        movie.overview
+      await insertMovie(userId, movie);
+      await markMovieSynced(
+        (await listMovies(userId)).find(
+          (local) => local.id === movie.id
+        )!.localId,
+        userId
       );
     }
   }
