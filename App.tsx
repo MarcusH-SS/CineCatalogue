@@ -132,7 +132,9 @@ export default function App() {
           state.isConnected &&
           state.isInternetReachable !== false
         ) {
-          await syncMovies(userId);
+          if (userId) {
+            await syncMovies(userId);
+          }
         }
       } catch (error) {
         console.warn('Sincronização pendente:', error);
